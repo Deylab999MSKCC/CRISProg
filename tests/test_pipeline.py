@@ -582,3 +582,103 @@ def test_reference_controls_vs_all(tmp_path, example_data):
     assert "association.reference: controls" in rep                       # check suggests it for this design
     gcal = pd.read_csv(tmp_path / "ref_controls" / "4_gene_test" / "calibration.tsv", sep="\t")
     assert gcal["frac_p_lt_0.05"].between(0.01, 0.1).all()
+
+
+def test_matched_background_sets():
+    from crisprog.background import compare, matched_sets
+    rng = np.random.default_rng(0)
+    expr = pd.Series(np.exp(rng.normal(0, 1.5, 2000)), index=[f"G{i:04d}" for i in range(2000)])
+    expr.iloc[:20] = 0                                                   # never drawn
+    progs = {"HIGH": list(expr.sort_values().index[-60:]), "MID": list(expr.index[500:540])}
+    sets, sizes, _ = matched_sets(progs, expr, 5, 20, 1)
+    assert len(sets) == 10 and (sizes.unmatched == 0).all()
+    assert sizes.set_index("program").loc["HIGH", "from_nearby_bins"] > 0      # HIGH fills the top bin
+    for s, gl in sets.items():
+        p = s.split(":", 1)[1]
+        assert len(gl) == len(set(gl)) == len(progs[p]) and not set(gl) & set(progs[p])
+        assert not set(gl) & set(expr.index[:20])
+        ratio = np.log(expr[gl].median() / expr[progs[p]].median())
+        assert abs(ratio) < 0.7, (s, ratio)                              # about the same expression level
+    # compare: 2000 units, program effects drawn like the 50 set effects (null) or shifted by 4 SD (real)
+    K, T = 50, 2000
+    owner = np.repeat(["P"], K)
+    se = rng.normal(0.3, 0.4, (T, K))                                    # random-set effects
+    eff_null = rng.normal(0.3, 0.4, (T, 1))
+    out, cal = compare(eff_null, se, owner, ["P"])
+    assert 0.03 < np.mean(out["p_vs_background"] < 0.05) < 0.07           # calibrated under the null
+    assert 0.03 < cal[0] < 0.07                                           # leave-one-out calibration too
+    out, _ = compare(eff_null + 1.6, se, owner, ["P"])
+    assert np.mean(out["p_vs_background"] < 0.05) > 0.9 and (out["t_vs_background"] > 0).all()
+
+
+@needs_r
+def test_random_gene_comparison_removes_broad_shift(tmp_path, example_data):
+    """G1001 knockdown thins every gene by its expression rank (most expressed genes lose the most reads; after
+    normalization the low ones go up): a broad, expression-level shift with no program biology, as seen in real
+    screens. The plain test calls it a hit for HIGH (80 random highly expressed genes without shared activity);
+    with the random-gene comparison it is not a hit, because random genes of the same expression move the same way.
+    The planted G0005 -> PROG_A and G0900 -> PROG_B effects stay hits."""
+    import anndata
+    import yaml
+    from crisprog import cli
+    ad = anndata.read_h5ad(example_data / "example.h5ad")
+    cells = ad.obs["guides"].astype(str).str.contains(r"(?:^|;)G1001_g[12](?:;|$)").to_numpy()
+    C = sp.csr_matrix(ad.layers["counts"]).astype(np.float64)
+    mean = np.asarray(C.mean(0)).ravel()
+    pct = pd.Series(mean).rank(pct=True).to_numpy()
+    keep = 1 - 0.5 * pct ** 2                                            # top genes keep ~50% of reads
+    rng = np.random.default_rng(3)
+    rows = np.flatnonzero(cells)
+    sub = C[rows].toarray()
+    C = C.tolil()
+    C[rows] = rng.binomial(sub.astype(int), keep[None, :])
+    C = sp.csr_matrix(C)
+    X = sp.csr_matrix(C.multiply(1e4 / np.asarray(C.sum(1))))
+    X.data = np.log1p(X.data)
+    ad.X, ad.layers["counts"] = X.astype(np.float32), C.astype(np.float32)
+    ad.write_h5ad(tmp_path / "shift.h5ad")
+    planted = {f"G{i:04d}" for i in range(1, 251)} | {f"G{i:04d}" for i in range(1001, 1121)}
+    pool = [g for g, q in zip(ad.var_names, pct) if 0.7 <= q < 0.97 and g not in planted]
+    high = list(rng.choice(pool, 80, replace=False))
+    gmt = tmp_path / "progs.gmt"
+    gmt.write_text(open(example_data / "programs.gmt").read() + "HIGH\tna\t" + "\t".join(high) + "\n")
+    out = {}
+    for use_bg in (False, True):
+        cfgp = _config(tmp_path, example_data, file=str(gmt))
+        c = yaml.safe_load(open(cfgp))
+        c["name"] = f"bg_{use_bg}"
+        c["data"]["h5ad"] = str(tmp_path / "shift.h5ad")
+        c["aucell"]["n_repeats"] = 1
+        c["background"] = {"enabled": use_bg, "n_sets": 30}
+        c["association"].update(n_perm=300, control_units=False)
+        yaml.safe_dump(c, open(cfgp, "w"))
+        cli.main(["run", cfgp, "--steps", "score,test"])
+        d = tmp_path / f"bg_{use_bg}"
+        out[use_bg] = pd.read_csv(d / "3_association" / "results.tsv", sep="\t").set_index(["unit", "program"])
+    plain, bg = out[False], out[True]
+    assert plain.loc[("G1001", "HIGH"), "hit"]                         # plain test: a hit
+    r = bg.loc[("G1001", "HIGH")]
+    assert r.fdr < 0.05 and not r.hit and r.fdr_vs_background > 0.05     # moves, but like random genes do
+    assert np.isclose(r.effect_sd, plain.loc[("G1001", "HIGH"), "effect_sd"])   # same plain effect
+    for u, p in (("G0005", "PROG_A"), ("G0900", "PROG_B")):              # planted effects stay hits
+        assert bg.loc[(u, p), "hit"] and bg.loc[(u, p), "fdr_vs_background"] < 0.05
+    extra = bg[bg["hit"]].index.difference([("G0005", "PROG_A"), ("G0900", "PROG_B")])
+    assert len(extra) <= 1, extra
+    assert bg.n_background.dropna().eq(30).all()
+    cal = pd.read_csv(tmp_path / "bg_True" / "3_association" / "calibration.tsv", sep="\t")
+    assert cal["background_null_frac_p_lt_0.05"].between(0.01, 0.12).all()
+    assert (tmp_path / "bg_True" / "2_scores" / "background_set_scores.h5").exists()
+    assert not (tmp_path / "bg_False" / "2_scores" / "background_set_scores.h5").exists()
+    sc = pd.read_csv(tmp_path / "bg_True" / "2_scores" / "aucell_scores.tsv", sep="\t", nrows=1)
+    assert not any(":" in c for c in sc.columns)                         # random sets kept out
+
+
+def test_min_effect_hit_rule():
+    from crisprog.utils import is_hit
+    r = pd.DataFrame({"fdr": [0.01, 0.01, 0.2, np.nan], "effect_sd": [0.1, -0.5, 0.9, 1.0]})
+    assert list(is_hit(r, {"fdr": 0.05, "min_effect": 0})) == [True, True, False, False]
+    assert list(is_hit(r, {"fdr": 0.05, "min_effect": 0.3})) == [False, True, False, False]
+    r = r.assign(fdr_vs_background=[0.01, 0.01, 0.01, 0.01], t_vs_background=[2.0, 3.0, 3.0, 3.0])
+    assert list(is_hit(r, {"fdr": 0.05, "min_effect": 0})) == [True, False, False, False]   # direction must agree
+    r["fdr_vs_background"] = [0.2, 0.01, 0.01, 0.01]
+    assert list(is_hit(r, {"fdr": 0.05, "min_effect": 0})) == [False, False, False, False]

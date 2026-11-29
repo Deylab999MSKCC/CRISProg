@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from .model import make_engine, permutation_test
-from .utils import benjamini_hochberg, log
+from .utils import benjamini_hochberg, is_hit, log
 
 
 def build_control_units(A, rows, target_cells, n_units, min_cells, seed):
@@ -156,7 +156,7 @@ def run_control_check(A, rows, Y, Z, codes, prog_names, a, res, real_n1, out):
         log("WARNING: control units look non-null in: " + ", ".join(f"{r.program} ({r.type})" for r in bad.itertuples())
             + ". Part of the program-level signal is not specific to the targets (e.g. guide detection that differs "
               "between cell states). Prefer associations with beyond_controls = True.")
-    hits = res["fdr"] < a["fdr"]
+    hits = pd.Series(is_hit(res, a), index=res.index)
     if hits.any():
         log(f"significant associations beyond the control effect floor (99th percentile of control |effect|): "
             f"{int((hits & res['beyond_controls'].fillna(False)).sum())} of {int(hits.sum())}")

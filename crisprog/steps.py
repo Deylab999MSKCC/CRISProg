@@ -11,7 +11,7 @@ from .aucell import program_recovery, read_scores, run_aucell
 from .data import read_programs
 from .model import make_engine, permutation_test
 from .plots import volcano
-from .utils import benjamini_hochberg, log
+from .utils import benjamini_hochberg, hit_rule, is_hit, log
 
 STEPS = ["check", "programs", "score", "test", "genes", "enrich", "annotate"]
 DIRS = {"check": "0_check", "programs": "1_programs", "score": "2_scores", "test": "3_association", "genes": "4_gene_test",
@@ -75,8 +75,18 @@ def step_score(cfg, ctx):
     recovery.to_csv(os.path.join(out, "program_genes.tsv"), sep="\t", index=False)
     au = cfg["aucell"]
     seed = au["seed"] if au["seed"] is not None else cfg["association"]["seed"]
-    S = run_aucell(A.X, A.genes, A.cells, scored, out, au["rscript"], au["cores"], au["max_rank"],
+    bg_sets = {}
+    if cfg["background"]["enabled"]:
+        from . import background
+        bg_sets = background.build(cfg, A, scored, out)
+    S = run_aucell(A.X, A.genes, A.cells, {**scored, **bg_sets}, out, au["rscript"], au["cores"], au["max_rank"],
                    seed, au["rankings_cache"], repeats=au["n_repeats"])
+    if bg_sets:                       # one AUCell run (same rankings) for programs and their random gene sets
+        background.save_set_scores(S[[c for c in bg_sets if c in S.columns]],
+                                   os.path.join(out, "background_set_scores.h5"))
+        S = S[[p for p in scored if p in S.columns]]
+        S.to_csv(os.path.join(out, "aucell_scores.tsv"), sep="\t", float_format="%.6g")
+        log("background_set_scores.h5: AUCell scores of the random gene sets (cells x sets)")
     rank_program_genes(A, S, scored, out, cfg["association"]["seed"])
 
 
@@ -115,6 +125,12 @@ def step_test(cfg, ctx):
     prog_names = list(S.columns)
     rows = A.rows_for(S.index)
     Y = S.loc[A.cells[rows], prog_names].to_numpy(dtype=float)
+    use_bg = bool(cfg["background"]["enabled"])
+    if use_bg:
+        bf = os.path.join(cfg["outdir"], DIRS["score"], "background_set_scores.h5")
+        if not os.path.exists(bf):
+            raise SystemExit(f"background.enabled is on but {bf} is missing: rerun the score step (it scores the "
+                             "random gene sets), or set background.enabled: false for the plain test only")
     U = A.U[rows]
     Z, znames, codes, strata, builtin = A.design(rows)
     n = len(rows)
@@ -133,7 +149,24 @@ def step_test(cfg, ctx):
     with np.errstate(divide="ignore", invalid="ignore"):
         effect_sd = beta / (se * np.sqrt(d)[:, None])
     p_ols = 2.0 * stats.t.sf(np.abs(t), eng.df)
-    bad = ~np.isfinite(t).any(axis=1)
+    if use_bg:                        # every unit on every random gene set: OLS effects, same model
+        from . import background
+        Yb, set_names, owner = background.load_set_scores(bf, A.cells[rows], prog_names)
+        set_eff = np.full((len(t_idx), Yb.shape[1]), np.nan)
+        for c0 in range(0, Yb.shape[1], 500):
+            eb = make_engine(U[:, t_idx], Yb[:, c0:c0 + 500], Z, A.ref_mask(rows))
+            b_b, se_b, _, d_b = eb.stats()
+            with np.errstate(divide="ignore", invalid="ignore"):
+                set_eff[:, c0:c0 + 500] = b_b / (se_b * np.sqrt(d_b)[:, None])
+        del Yb, eb
+        bgc, bg_cal = background.compare(effect_sd, set_eff, owner, prog_names)
+        p_bg = bgc["p_vs_background"]
+        fdr_bg = (np.column_stack([benjamini_hochberg(p_bg[:, j]) for j in range(len(prog_names))])
+                  if a["fdr_scope"] == "program" else benjamini_hochberg(p_bg.ravel()).reshape(p_bg.shape))
+        log(f"random-gene comparison: {int(np.median(bgc['n_background'][np.isfinite(bgc['n_background'])]))} "
+            f"random gene sets per program; calibration (share of random sets with p < 0.05 against the other "
+            f"sets of their program; ~0.05 expected): median {np.nanmedian(bg_cal):.3f}")
+    bad =~np.isfinite(t).any(axis=1)
     if bad.any():
         log(f"{int(bad.sum())} unit(s) cannot be estimated (their cells are explained by the covariates, e.g. "
             f"all in batches without reference cells): {', '.join(A.units.unit.iloc[t_idx[bad]].astype(str)[:10])}")
@@ -170,6 +203,13 @@ def step_test(cfg, ctx):
         "target_genes": np.repeat(A.units["target_genes"].to_numpy(), P),
         "target_ids": np.repeat(A.units["target_ids"].to_numpy(), P), "guides": np.repeat(A.units["guides"].to_numpy(), P),
     })
+    if use_bg:
+        k = res.columns.get_loc("fdr") + 1
+        for c in ("background_mean", "background_sd", "n_background", "t_vs_background", "p_vs_background"):
+            res.insert(k, c, full(bgc[c]).ravel())
+            k += 1
+        res.insert(k, "fdr_vs_background", full(fdr_bg).ravel())
+    res.insert(res.columns.get_loc("fdr") + 1, "hit", is_hit(res, a))
     res["program"] = pd.Categorical(res["program"], prog_names)
     res = res.sort_values(["program", "p_perm", "p_ols"]).reset_index(drop=True)
     res["program"] = res["program"].astype(str)
@@ -182,21 +222,27 @@ def step_test(cfg, ctx):
     cal = pd.DataFrame({
         "program": prog_names, "n_tested": len(t_idx), "null_frac_p_ols_lt_0.05": null_frac,
         "obs_frac_p_perm_lt_0.05": np.nanmean(p_perm < 0.05, axis=0),
-        f"hits_fdr_lt_{a['fdr']:g}": np.nansum(fdr < a["fdr"], axis=0).astype(int),
+        **({"background_null_frac_p_lt_0.05": bg_cal} if use_bg else {}),
+        "hits": res.groupby("program", sort=False)["hit"].sum().reindex(prog_names).fillna(0).astype(int).to_numpy(),
         **{f"coef_{nm}": eng.cov_coef[k] for k, nm in enumerate(znames) if nm != "intercept"}})
     cal.to_csv(os.path.join(out, "calibration.tsv"), sep="\t", index=False, float_format="%.4g")
-    volcano(res, os.path.join(out, "volcano"), a["fdr"], program_sizes={p: len(prog_sets[p]) for p in prog_names})
+    volcano(res, os.path.join(out, "volcano"), program_sizes={p: len(prog_sets[p]) for p in prog_names})
     with open(os.path.join(out, "run_info.json"), "w") as fh:
         json.dump({"cells_analyzed": n, "units_tested": int(len(t_idx)), "design": znames, "strata": strata,
-                   "reference": A.reference,
+                   "reference": A.reference, "random_gene_comparison": use_bg, "fdr_scope": a["fdr_scope"],
+                   "min_effect": a["min_effect"],
                    "p_perm": "pooled" if pooled else "own", "minutes": round((time.time() - t0) / 60, 2)}, fh, indent=2)
     log("calibration (share of shuffled tests with OLS p < 0.05; ~0.05 = well calibrated):")
-    print(cal[["program", "n_tested", "null_frac_p_ols_lt_0.05", f"hits_fdr_lt_{a['fdr']:g}"]]
+    print(cal[["program", "n_tested", "null_frac_p_ols_lt_0.05"]
+              + (["background_null_frac_p_lt_0.05"] if use_bg else []) + ["hits"]]
           .to_string(index=False, float_format=lambda x: f"{x:.3g}"), flush=True)
-    hits = res[res["fdr"] < a["fdr"]]
-    log(f"{len(hits)} unit-program associations at FDR < {a['fdr']:g}")
+    hits = res[res["hit"]]
+    log(f"{len(hits)} unit-program associations: {hit_rule(a)}"
+        + (" and more than random genes of the same expression (fdr_vs_background, same direction)"
+           if use_bg else ""))
     if len(hits):
         cols = ["unit", "unit_type", "program", "n_perturbed", "effect_sd", "p_perm", "fdr", "target_in_program"]
+        cols += ["background_mean", "fdr_vs_background"] if use_bg else []
         cols += [c for c in ("beyond_controls",) if c in hits.columns]
         print(hits[cols]
               .to_string(index=False, float_format=lambda x: f"{x:.3g}"), flush=True)

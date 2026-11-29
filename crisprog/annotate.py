@@ -19,7 +19,7 @@ import subprocess
 
 import pandas as pd
 
-from .utils import log
+from .utils import is_hit, log
 
 INSTRUCTIONS = """# CRISProg annotation instructions
 
@@ -113,7 +113,7 @@ def build_packet(cfg, out):
     cal = _read(os.path.join(od, DIRS["test"], "calibration.tsv"))
     info = json.load(open(os.path.join(od, DIRS["test"], "run_info.json"))) if os.path.exists(
         os.path.join(od, DIRS["test"], "run_info.json")) else {}
-    hits = res[res.fdr < a["fdr"]] if len(res) else res
+    hits = res[is_hit(res, a)] if len(res) else res
     summ = _read(os.path.join(od, DIRS["genes"], "program_summary.tsv"))
     ov = _read(os.path.join(od, DIRS["genes"], "overlap.tsv"))
     gcal = _read(os.path.join(od, DIRS["genes"], "calibration.tsv"))

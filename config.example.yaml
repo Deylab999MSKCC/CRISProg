@@ -65,14 +65,21 @@ aucell:
   rankings_cache: null
   seed: null
   n_repeats: 5
+background:               # random-gene comparison (default): hits must also move the program more than random
+  enabled: true           #   gene sets of the same expression do (no WT / control cells needed)
+  n_sets: 50              # random gene sets per program
+  bins: 20                # expression bins for matching
+  genes: null             # candidate genes (one per line); default programs.background, else all measured genes
+  seed: null
 association:
   min_perturbed: 10
   n_perm: 10000
   perm_p: auto
   pool_bins: 5
   depth_bins: 10
-  fdr_scope: program
+  fdr_scope: all          # all: one BH over every test | program: BH within each program
   fdr: 0.05
+  min_effect: 0           # hits also need |effect_sd| >= this
   seed: 1
   reference: all          # all: every other cell is the 0 group | controls: control cells only (one perturbation per cell)
   control_units: auto

@@ -185,7 +185,17 @@ def suggest_and_explain(cfg, A, znames):
         + ("shuffles of each unit's labels among its own cells and the control cells of the same depth bin and batch"
            if ref == "controls" else
            "shuffles of guide labels among cells of the same guide count, depth bin and batch")
-        + f" (pooled across similar units when more than 50 are tested); FDR within each program; hits are FDR < {a['fdr']}.")
+        + " (pooled across similar units when more than 50 are tested); FDR "
+        + ("over all tests" if a["fdr_scope"] == "all" else "within each program")
+        + f"; hits are FDR < {a['fdr']}" + (f" and |effect| >= {a['min_effect']} SD" if a.get("min_effect") else "") + ".")
+    bg = cfg["background"]
+    exp("Model", "background.enabled", bg["enabled"],
+        f"Hits must also move the program more than {bg['n_sets']} random gene sets with the same expression do: "
+        "every perturbation is tested on every set, and the program's effect is compared with the spread of the "
+        "sets' effects (t test, fdr_vs_background). This removes broad shifts that move every gene set of that "
+        "expression profile. Needs no WT or control cells." if bg["enabled"] else
+        "Plain test only: strong perturbations that shift many genes by expression level can make almost every "
+        "program significant; background.enabled: true also compares each program with random genes.")
 
     # ---- programs ----
     exp("Programs", "programs.file", cfg["programs"]["file"],

@@ -34,7 +34,7 @@ from scipy import stats
 
 from .data import read_programs, target_genes
 from .model import RefEngine, make_engine, stratified_permutation
-from .utils import benjamini_hochberg, log
+from .utils import benjamini_hochberg, is_hit, log
 
 
 def _fit(Xu, Y, Z, ref=None):
@@ -47,7 +47,7 @@ def run_gene_test(cfg, A, out):
     from .steps import DIRS, programs_path
     g, a = cfg["gene_test"], cfg["association"]
     res = pd.read_csv(os.path.join(cfg["outdir"], DIRS["test"], "results.tsv"), sep="\t")
-    hits = res[res.fdr < a["fdr"]]
+    hits = res[is_hit(res, a)]
     if hits.empty:
         log("no significant associations; nothing to follow up")
         return

@@ -74,8 +74,18 @@ DEFAULTS = {
     "aucell": {"rscript": "Rscript", "cores": 1, "max_rank": None, "rankings_cache": None,
                "seed": None,                # tie-breaking seed (default: association.seed)
                "n_repeats": 5},             # average the AUC over this many tie-breaking seeds (1 = fastest)
+    "background": {"enabled": True,        # hits must also move the program more than random gene sets of the
+                                           # same expression (t test against the sets' effects; see background.py);
+                                           # false = the plain test only
+                   "n_sets": 50,           # random gene sets per program
+                   "bins": 20,             # expression bins for matching (mean normalized expression)
+                   "genes": None,          # candidate genes, one per line (default programs.background, else all)
+                   "seed": None},          # default association.seed
     "association": {"min_perturbed": 10, "n_perm": 10000, "perm_p": "auto", "pool_bins": 5, "depth_bins": 10,
-                    "fdr_scope": "program", "fdr": 0.05, "seed": 1,
+                    "fdr_scope": "all",           # all: one BH over every unit x program test | program: BH
+                                                  # within each program
+                    "fdr": 0.05, "seed": 1,
+                    "min_effect": 0,              # hits also need |effect_sd| >= this (0 = FDR only)
                     # which cells a unit is compared with: all (every other cell; fits high-MOI screens) |
                     # controls (only cells with control guides and no targeting guide, e.g. WT / non-targeting;
                     # for one-perturbation-per-cell screens where a few perturbations hold many cells)
@@ -106,7 +116,7 @@ DEFAULTS = {
 
 PATH_KEYS = [("data", "h5ad"), ("data", "target_map"), ("programs", "file"), ("programs", "background"),
              ("programs", "discover", "h5ad"),
-             ("aucell", "rankings_cache")]
+             ("aucell", "rankings_cache"), ("background", "genes")]
 
 
 def _merge(base, over):
@@ -156,6 +166,14 @@ def load(path):
     if cfg["association"]["reference"] not in ("all", "controls"):
         raise SystemExit(f"config: association.reference must be all or controls "
                          f"(got {cfg['association']['reference']!r})")
+    if cfg["association"]["fdr_scope"] not in ("all", "program"):
+        raise SystemExit(f"config: association.fdr_scope must be all or program "
+                         f"(got {cfg['association']['fdr_scope']!r})")
+    if int(cfg["background"]["n_sets"]) < 1:
+        raise SystemExit("config: background.n_sets must be >= 1 (or set background.enabled: false)")
+    if int(cfg["background"]["n_sets"]) < 10:
+        print(f"WARNING: background.n_sets {cfg['background']['n_sets']}: with few random sets the comparison has "
+              "little power (50 recommended)", flush=True)
     for k, src in (("h5ad", "h5ad"), ("counts_layer", "counts_layer"), ("gene_col", "gene_col")):
         if disc[k] is None:
             disc[k] = cfg["data"][src]
