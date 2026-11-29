@@ -35,7 +35,7 @@ def check_numbers(report, packet):
     """Numbers in the report that do not occur in the packet: q values, signed decimals, x/y counts."""
     rep, pk = report.translate(MINUS), packet.translate(MINUS)
     problems = []
-    for q in sorted(set(re.findall(r"q\s*=\s*([0-9.]+(?:e-?\d+)?)", rep))):
+    for q in sorted(set(re.findall(r"q\s*=\s*(\d+(?:\.\d+)?(?:e-?\d+)?)", rep))):
         if f"q={q}" not in pk:
             problems.append(("q value", f"q={q}"))
     pk_vals = _decimals(pk)
@@ -162,7 +162,13 @@ def ai_factcheck(out, an, backend, required):
     except (SystemExit, Exception) as ex:
         return None, str(ex)[:300]
     body, _, flog = text.partition("## Fact-check log")
-    return body.strip() + "\n", flog.strip()
+    body = body.strip()
+    draft = open(os.path.join(out, "report_draft.md")).read().strip()
+    if body.startswith("# "):                 # the draft's own title (or none), not one the fact-check added
+        body = body.split("\n", 1)[1].strip() if "\n" in body else ""
+    if draft.startswith("# "):
+        body = draft.splitlines()[0] + "\n\n" + body
+    return body + "\n", flog.strip()
 
 
 # ------------------------------------------------------------------------------------------------- rendering

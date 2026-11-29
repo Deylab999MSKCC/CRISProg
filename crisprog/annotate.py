@@ -14,6 +14,7 @@ The report is written to report.md.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -301,10 +302,12 @@ REQUIRED = ("## Overview", "## Programs", "## Regulators", "## References")
 
 
 def strip_preamble(text):
-    """Drop anything before the report's first heading (e.g. 'Writing the report now.')."""
+    """Drop anything before the report's first heading (e.g. 'Writing the report now.') and section numbers in
+    headings ('## 1. Overview' -> '## Overview'), so the required sections are found however they are numbered."""
     lines = text.strip().splitlines()
     first = next((i for i, x in enumerate(lines) if x.startswith("#")), 0)
-    return "\n".join(lines[first:]).strip()
+    body = "\n".join(lines[first:]).strip()
+    return re.sub(r"^(#{2,3}) +\d+[.)]? +", r"\1 ", body, flags=re.M)
 
 
 def check_report(text, required=REQUIRED, min_words=300):
